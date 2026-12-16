@@ -1,0 +1,15 @@
+# Environnements Python / Node
+.venv/
+__pycache__/
+node_modules/
+.next/
+
+# Variables d'environnement et secrets
+.env
+.env.local
+
+# Fichiers système et IDE
+.DS_Store
+.vscode/
+.idea/
+*.log
