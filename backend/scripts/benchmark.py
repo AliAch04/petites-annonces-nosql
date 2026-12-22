@@ -13,7 +13,7 @@ SCENARIOS = [
     },
     {
         "name": "2. Faute de frappe (Fuzzy)",
-        "params": {"q": "Peugot 208 essance", "limit": 20},
+        "params": {"q": "Peugot essance", "limit": 20},
     },
     {
         "name": "3. Accents & Pluriels",
@@ -66,23 +66,36 @@ def check_endpoint(path):
         return False
 
 
+HEADERS = {"Connection": "close"}
+
 def run_engine_benchmark(path, params, iterations):
     latencies = []
     last_count = 0
+    errors = 0
 
-    # 1 requête de chauffe (warmup) non comptabilisée
-    requests.get(f"{BASE_URL}{path}", params=params, timeout=10)
+    # Warmup protégé
+    try:
+        requests.get(f"{BASE_URL}{path}", params=params, headers=HEADERS, timeout=10)
+    except requests.RequestException as e:
+        print(f"⚠️ Erreur warmup sur {path} ({params}): {e}")
 
     for _ in range(iterations):
-        t0 = time.perf_counter()
-        resp = requests.get(f"{BASE_URL}{path}", params=params, timeout=10)
-        client_ms = (time.perf_counter() - t0) * 1000
+        try:
+            t0 = time.perf_counter()
+            resp = requests.get(f"{BASE_URL}{path}", params=params, headers=HEADERS, timeout=10)
+            client_ms = (time.perf_counter() - t0) * 1000
 
-        if resp.status_code == 200:
-            body = resp.json()
-            # Utilise le temps serveur si présent, sinon le temps client
-            latencies.append(body.get("elapsed_ms", client_ms))
-            last_count = body.get("count", 0)
+            if resp.status_code == 200:
+                body = resp.json()
+                latencies.append(body.get("elapsed_ms", client_ms))
+                last_count = body.get("count", 0)
+            else:
+                errors += 1
+        except requests.RequestException:
+            errors += 1
+
+    if errors:
+        print(f"⚠️ {errors}/{iterations} requêtes échouées sur {path}")
 
     return {
         "p50": round(percentile(latencies, 50), 2),
@@ -90,7 +103,6 @@ def run_engine_benchmark(path, params, iterations):
         "avg": round(statistics.mean(latencies), 2) if latencies else 0.0,
         "count": last_count,
     }
-
 
 def generate_chart(results, has_es):
     try:
