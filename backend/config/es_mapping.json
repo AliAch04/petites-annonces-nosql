@@ -1,0 +1,89 @@
+
+{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0,
+    "analysis": {
+      "filter": {
+        "french_elision": {
+          "type": "elision",
+          "articles_case": true,
+          "articles": [
+            "l", "m", "t", "qu", "n", "s", "j", "d", "c",
+            "jusqu", "quoiqu", "lorsqu", "puisqu"
+          ]
+        },
+        "french_stop": {
+          "type": "stop",
+          "stopwords": "_french_"
+        },
+        "french_stemmer": {
+          "type": "stemmer",
+          "language": "light_french"
+        }
+      },
+      "analyzer": {
+        "french_custom": {
+          "type": "custom",
+          "tokenizer": "standard",
+          "filter": [
+            "french_elision",
+            "lowercase",
+            "french_stop",
+            "asciifolding",
+            "french_stemmer"
+          ]
+        }
+      }
+    }
+  },
+  "mappings": {
+    "properties": {
+      "title": {
+        "type": "text",
+        "analyzer": "french_custom"
+      },
+      "description": {
+        "type": "text",
+        "analyzer": "french_custom"
+      },
+      "category": {
+        "type": "keyword"
+      },
+      "price": {
+        "type": "integer"
+      },
+      "city": {
+        "type": "keyword"
+      },
+      "location": {
+        "type": "geo_point"
+      },
+      "seller_id": {
+        "type": "keyword"
+      },
+      "created_at": {
+        "type": "date"
+      },
+      "attributes": {
+        "type": "object",
+        "properties": {
+          "brand": { "type": "keyword" },
+          "model": { "type": "keyword" },
+          "year": { "type": "integer" },
+          "mileage": { "type": "integer" },
+          "fuel": { "type": "keyword" },
+          "transmission": { "type": "keyword" },
+          "storage_gb": { "type": "integer" },
+          "condition": { "type": "keyword" },
+          "contract_type": { "type": "keyword" },
+          "sector": { "type": "keyword" },
+          "remote": { "type": "boolean" },
+          "experience_years": { "type": "integer" },
+          "furniture_type": { "type": "keyword" },
+          "material": { "type": "keyword" }
+        }
+      }
+    }
+  }
+}
