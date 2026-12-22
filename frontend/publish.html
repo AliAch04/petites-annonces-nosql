@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Publier une annonce — Petites Annonces NoSQL</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen py-10 px-4">
+
+  <div class="max-w-2xl mx-auto bg-white rounded-2xl shadow-sm border border-slate-200 p-8">
+    <div class="mb-6">
+      <h1 class="text-2xl font-bold text-slate-900">Publier une nouvelle annonce</h1>
+      <p class="text-sm text-slate-500 mt-1">
+        Modèle polymorphe MongoDB — les champs spécifiques s'adaptent à la catégorie.
+      </p>
+    </div>
+
+    <form id="listingForm" class="space-y-5">
+      <!-- Catégorie -->
+      <div>
+        <label class="block text-sm font-medium mb-1">Catégorie</label>
+        <select id="category" required class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <option value="voitures">🚗 Voitures</option>
+          <option value="telephones">📱 Téléphones</option>
+          <option value="emploi">💼 Emploi</option>
+          <option value="meubles">🛋️ Meubles</option>
+        </select>
+      </div>
+
+      <!-- Champs communs -->
+      <div>
+        <label class="block text-sm font-medium mb-1">Titre de l'annonce</label>
+        <input id="title" type="text" required placeholder="Ex: Peugeot 208 GT Line 2022"
+          class="w-full rounded-lg border border-slate-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500" />
+      </div>
+
+      <div>
+        <label class="block text-sm font-medium mb-1">Description</label>
+        <textarea id="description" rows="3" required placeholder="Décrivez votre annonce en détail..."
+          class="w-full rounded-lg border border-slate-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500"></textarea>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label id="priceLabel" class="block text-sm font-medium mb-1">Prix (MAD)</label>
+          <input id="price" type="number" min="0" required placeholder="145000"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500" />
+        </div>
+
+        <div>
+          <label class="block text-sm font-medium mb-1">Ville</label>
+          <select id="city" required class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <option value="Rabat">Rabat</option>
+            <option value="Casablanca">Casablanca</option>
+            <option value="Marrakech">Marrakech</option>
+            <option value="Tanger">Tanger</option>
+            <option value="Fès">Fès</option>
+            <option value="Agadir">Agadir</option>
+            <option value="Meknès">Meknès</option>
+            <option value="Oujda">Oujda</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Zone dynamique : Attributs polymorphes -->
+      <div class="pt-4 border-t border-slate-200">
+        <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500 mb-3">
+          Attributs spécifiques
+        </h2>
+        <div id="dynamicFields" class="grid grid-cols-1 sm:grid-cols-2 gap-4"></div>
+      </div>
+
+      <!-- Bouton d'envoi -->
+      <button type="submit"
+        class="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2.5 px-4 rounded-lg transition">
+        Publier l'annonce dans MongoDB
+      </button>
+    </form>
+
+    <!-- Message de retour -->
+    <div id="feedback" class="hidden mt-5 p-4 rounded-lg text-sm"></div>
+  </div>
+
+  <script>
+    const API_URL = "http://127.0.0.1:8000/api/listings";
+
+    const CITY_COORDS = {
+      "Rabat": [-6.8498, 34.0209],
+      "Casablanca": [-7.5898, 33.5731],
+      "Marrakech": [-7.9811, 31.6295],
+      "Tanger": [-5.8340, 35.7595],
+      "Fès": [-5.0003, 34.0331],
+      "Agadir": [-9.5981, 30.4278],
+      "Meknès": [-5.5407, 33.8935],
+      "Oujda": [-1.9086, 34.6814]
+    };
+
+    const CATEGORY_SCHEMAS = {
+      voitures: [
+        { name: "brand", label: "Marque", type: "text", placeholder: "Peugeot" },
+        { name: "model", label: "Modèle", type: "text", placeholder: "208" },
+        { name: "year", label: "Année", type: "number", placeholder: "2022" },
+        { name: "mileage", label: "Kilométrage (km)", type: "number", placeholder: "45000" },
+        { name: "fuel", label: "Carburant", type: "select", options: ["Essence", "Diesel", "Hybride", "Électrique"] },
+        { name: "transmission", label: "Boîte", type: "select", options: ["Manuelle", "Automatique"] }
+      ],
+      telephones: [
+        { name: "brand", label: "Marque", type: "text", placeholder: "Apple" },
+        { name: "model", label: "Modèle", type: "text", placeholder: "iPhone 15" },
+        { name: "storage_gb", label: "Stockage (Go)", type: "select", options: [64, 128, 256, 512], isNumber: true },
+        { name: "condition", label: "État", type: "select", options: ["Neuf", "Très bon état", "Bon état", "État correct"] }
+      ],
+      emploi: [
+        { name: "contract_type", label: "Type de contrat", type: "select", options: ["CDI", "CDD", "Freelance", "Stage"] },
+        { name: "sector", label: "Secteur", type: "select", options: ["Informatique", "Finance", "Marketing", "Commerce", "Industrie"] },
+        { name: "experience_years", label: "Expérience (ans)", type: "number", placeholder: "2" },
+        { name: "remote", label: "Télétravail", type: "select", options: ["Oui", "Non"], isBool: true }
+      ],
+      meubles: [
+        { name: "furniture_type", label: "Type de meuble", type: "text", placeholder: "Canapé" },
+        { name: "material", label: "Matériau", type: "text", placeholder: "Bois massif" },
+        { name: "condition", label: "État", type: "select", options: ["Neuf", "Très bon état", "Bon état", "État correct"] }
+      ]
+    };
+
+    const categoryEl = document.getElementById("category");
+    const dynamicFieldsEl = document.getElementById("dynamicFields");
+    const priceLabelEl = document.getElementById("priceLabel");
+    const feedbackEl = document.getElementById("feedback");
+
+    function renderDynamicFields(category) {
+      priceLabelEl.textContent = category === "emploi" ? "Salaire mensuel (MAD)" : "Prix (MAD)";
+      dynamicFieldsEl.innerHTML = "";
+
+      CATEGORY_SCHEMAS[category].forEach(field => {
+        const wrapper = document.createElement("div");
+        let inputHtml = "";
+
+        if (field.type === "select") {
+          const opts = field.options.map(o => `<option value="${o}">${o}</option>`).join("");
+          inputHtml = `<select data-attr="${field.name}" data-num="${!!field.isNumber}" data-bool="${!!field.isBool}"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white">${opts}</select>`;
+        } else {
+          inputHtml = `<input type="${field.type}" required placeholder="${field.placeholder || ""}"
+            data-attr="${field.name}" data-num="${field.type === "number"}"
+            class="w-full rounded-lg border border-slate-300 px-3 py-2" />`;
+        }
+
+        wrapper.innerHTML = `<label class="block text-sm font-medium mb-1">${field.label}</label>${inputHtml}`;
+        dynamicFieldsEl.appendChild(wrapper);
+      });
+    }
+
+    categoryEl.addEventListener("change", (e) => renderDynamicFields(e.target.value));
+    renderDynamicFields(categoryEl.value);
+
+    document.getElementById("listingForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      feedbackEl.classList.add("hidden");
+
+      const city = document.getElementById("city").value;
+      const [lon, lat] = CITY_COORDS[city];
+
+      // Récupération des attributs polymorphes
+      const attributes = {};
+      dynamicFieldsEl.querySelectorAll("[data-attr]").forEach(el => {
+        const key = el.dataset.attr;
+        let val = el.value;
+        if (el.dataset.num === "true") val = Number(val);
+        if (el.dataset.bool === "true") val = (val === "Oui");
+        attributes[key] = val;
+      });
+
+      const payload = {
+        title: document.getElementById("title").value.trim(),
+        description: document.getElementById("description").value.trim(),
+        category: categoryEl.value,
+        price: Number(document.getElementById("price").value),
+        city,
+        lon,
+        lat,
+        attributes
+      };
+
+      try {
+        const res = await fetch(API_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+
+        if (!res.ok) throw new Error(data.detail || "Erreur lors de la publication");
+
+        feedbackEl.className = "mt-5 p-4 rounded-lg text-sm bg-emerald-50 text-emerald-800 border border-emerald-200";
+        feedbackEl.innerHTML = `✅ Annonce publiée avec succès ! ID MongoDB : <strong>${data.id}</strong>`;
+        e.target.reset();
+        renderDynamicFields(categoryEl.value);
+      } catch (err) {
+        feedbackEl.className = "mt-5 p-4 rounded-lg text-sm bg-red-50 text-red-800 border border-red-200";
+        feedbackEl.textContent = `❌ Erreur : ${err.message}. Vérifiez que FastAPI tourne sur le port 8000.`;
+      }
+    });
+  </script>
+</body>
+</html>
