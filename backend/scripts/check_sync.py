@@ -26,7 +26,7 @@ def wait_for(key, term, expected):
 def main():
     term = uuid.uuid4().hex
     payload = dict(title="Test " + term, description=term, city="Fès", price=120000,
-                   category="voitures", lat=34.0331, lon=-5.0003, attributes={"brand": "Test"})
+                category="voitures", lat=34.0331, lon=-5.0003, attributes={"brand": "Test"})
     key = call("POST", "/listings", json=payload)["id"]
     print("ID temporaire", key)
     path = "/listings/" + key
