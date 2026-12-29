@@ -158,6 +158,14 @@ function panel(name, outcome, variant) {
   return col;
 }
 
+function distanceMeters(point, lat, lon) {
+  const rad = Math.PI / 180;
+  const a = Math.sin((point.lat - lat) * rad / 2) ** 2
+    + Math.cos(lat * rad) * Math.cos(point.lat * rad)
+    * Math.sin((point.lon - lon) * rad / 2) ** 2;
+  return 2 * 6371008.8 * Math.asin(Math.sqrt(Math.min(1, a)));
+}
+
 async function run(page = 1) {
   const id = ++version, p = new URLSearchParams();
   for (const [k, v] of new FormData(form)) if (v.trim()) p.set(k, v.trim());
@@ -166,7 +174,17 @@ async function run(page = 1) {
   $('pages').replaceChildren();
   $('facets').replaceChildren();
   status.textContent = 'Recherche…';
+  const feedback = $('filter-feedback');
+  feedback.textContent = '';
   try {
+    for (const input of fields) {
+      if (!input.willValidate || input.validity.valid) continue;
+      const rangeError = input.validity.rangeUnderflow || input.validity.rangeOverflow;
+      const message = rangeError && input.min && input.max
+        ? `${input.getAttribute('aria-label')} : entre ${input.min} et ${input.max}.`
+        : input.validationMessage;
+      throw Error(message);
+    }
     if (p.has('lon') !== p.has('lat') || (p.has('radius_km') && !p.has('lon')))
       throw Error('Indiquez latitude et longitude pour le rayon.');
     if (p.has('min_price') && p.has('max_price') && +p.get('min_price') > +p.get('max_price'))
@@ -189,6 +207,13 @@ async function run(page = 1) {
     const data = await request('es', p);
     if (id !== version) return;
     status.textContent = data.total.toLocaleString('fr-FR') + ' annonces · ' + data.elapsed_ms + ' ms';
+    if (p.has('radius_km')) {
+      feedback.textContent = data.total.toLocaleString('fr-FR') + ' annonce' +
+        (data.total === 1 ? '' : 's') + ' dans un rayon de ' + p.get('radius_km') + ' km';
+      for (const row of data.results) {
+        if (row.location) row.distance_m ??= distanceMeters(row.location, +p.get('lat'), +p.get('lon'));
+      }
+    }
     facets(data.facets);
     root.append(...data.results.map(card));
     if (!data.total) root.append(node('p', 'Aucun résultat. Essayez de retirer un filtre.'));
@@ -202,6 +227,7 @@ async function run(page = 1) {
   } catch (err) {
     if (id === version) {
       status.textContent = err.message;
+      feedback.textContent = err.message;
       if (!comparing) facets({});
     }
   }
@@ -220,6 +246,8 @@ function mode(compare) {
 
 $('browse').onclick = () => mode(false);
 $('compare').onclick = () => mode(true);
+// Validate in run() so a blocked submission cannot leave stale results visible.
+form.noValidate = true;
 form.onsubmit = e => { e.preventDefault(); run(); };
 fields.category.onchange = () => { selected = {}; run(); };
 fields.city.onchange = $('order').onchange = () => run();
