@@ -1,36 +1,176 @@
 <!doctype html>
 <html lang="fr">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Souk • Annonces au Maroc</title>
-<link rel="stylesheet" href="style.css">
-<header><nav><strong><b>◆</b> souk.</strong><div><button id="browse" aria-pressed="true">Annonces</button><button id="compare" aria-pressed="false">Comparateur</button><a href="publish.html">Publier</a></div></nav></header>
-<main>
-<section class="hero">
-<small>MAROC &nbsp; / &nbsp; PETITES ANNONCES</small>
-<h1 id="heading">Que cherchez-vous ?</h1>
-<form id="search">
-<input name="q" type="search" maxlength="200" placeholder="Renault Clio, canapé, iPhone…" aria-label="Recherche">
-<select name="category" aria-label="Catégorie"><option value="">Toutes les catégories</option><option value="voitures">Voitures</option><option value="telephones">Téléphones</option><option value="emploi">Emploi</option><option value="meubles">Meubles</option></select>
-<select name="city" aria-label="Ville"><option value="">Toutes les villes</option></select>
-<button class="primary">Rechercher ↗</button>
-</form></section>
-<div class="layout">
-<aside><div class="line"><strong>Filtres</strong><button id="clear">Réinitialiser</button></div>
-<h3>Budget en DH</h3><div class="pair">
-<input form="search" name="min_price" type="number" min="0" placeholder="Min" aria-label="Prix minimum">
-<input form="search" name="max_price" type="number" min="0" placeholder="Max" aria-label="Prix maximum"></div>
-<h3>Autour d’un point</h3>
-<button id="gps">◎ Ma position</button>
-<div class="pair"><input name="lat" form="search" type="number" step="any" min="-90" max="90" placeholder="Latitude" aria-label="Latitude">
-<input name="lon" form="search" type="number" step="any" min="-180" max="180" placeholder="Longitude" aria-label="Longitude"></div>
-<input name="radius_km" form="search" type="number" min="0.1" max="20000" step="any" placeholder="Rayon en km" aria-label="Rayon en kilomètres">
-<button class="apply" form="search">Appliquer les filtres</button>
-<div id="facets"></div></aside>
-<section><div class="line"><strong id="status" role="status"></strong>
-<select id="order" aria-label="Trier par"><option value="relevance">Pertinence</option><option value="recent">Plus récentes</option><option value="price_asc">Prix croissant</option><option value="price_desc">Prix décroissant</option><option value="distance">Distance</option></select></div>
-<p id="hint" hidden>Les deux moteurs reçoivent les mêmes critères. Cochez les annonces pertinentes parmi les cinq premières de chaque colonne. Les places manquantes comptent pour zéro. Avec un rayon, MongoDB filtre le texte par expression régulière et trie par distance.</p>
-<div id="results"></div><div id="pages" class="line"></div></section>
-</div></main>
-<script src="app.js"></script>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Souk • Annonces au Maroc</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <nav>
+      <strong><b>◆</b> souk.</strong>
+      <div class="nav-actions">
+        <button id="browse" type="button" aria-pressed="true">Annonces</button>
+
+        <button id="compare" type="button" class="nav-compare" aria-pressed="false" title="Comparer MongoDB et Elasticsearch côte à côte">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="7.5" height="16" rx="1.5"/>
+            <rect x="13.5" y="4" width="7.5" height="16" rx="1.5"/>
+            <path d="M12 2v20" stroke-dasharray="2 2.5"/>
+          </svg>
+          
+          <span class="nav-badge">Mongo / ES</span>
+        </button>
+
+        <a href="publish.html" id="open-publish" class="nav-publish">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          <span>Publier</span>
+        </a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <small>MAROC &nbsp; / &nbsp; PETITES ANNONCES</small>
+      <h1 id="heading">Que cherchez-vous ?</h1>
+      <form id="search">
+        <input name="q" type="search" maxlength="200" placeholder="Renault Clio, canapé, iPhone…" aria-label="Recherche">
+        <select name="category" aria-label="Catégorie">
+          <option value="">Toutes les catégories</option>
+          <option value="voitures">Voitures</option>
+          <option value="telephones">Téléphones</option>
+          <option value="emploi">Emploi</option>
+          <option value="meubles">Meubles</option>
+        </select>
+        <select name="city" aria-label="Ville">
+          <option value="">Toutes les villes</option>
+        </select>
+        <button type="submit" class="primary">Rechercher ↗</button>
+      </form>
+    </section>
+
+    <div class="layout">
+      <aside>
+        <div class="line">
+          <strong>Filtres</strong>
+          <button id="clear" type="button">Réinitialiser</button>
+        </div>
+
+        <h3>Budget en DH</h3>
+        <div class="pair">
+          <input form="search" name="min_price" type="number" min="0" placeholder="Min" aria-label="Prix minimum">
+          <input form="search" name="max_price" type="number" min="0" placeholder="Max" aria-label="Prix maximum">
+        </div>
+
+        <h3>Autour d’un point</h3>
+        <button id="gps" type="button">◎ Ma position</button>
+        <div class="pair">
+          <input name="lat" form="search" type="number" step="any" min="-90" max="90" placeholder="Latitude" aria-label="Latitude">
+          <input name="lon" form="search" type="number" step="any" min="-180" max="180" placeholder="Longitude" aria-label="Longitude">
+        </div>
+        <input name="radius_km" form="search" type="number" min="0.1" max="20000" step="any" placeholder="Rayon en km" aria-label="Rayon en kilomètres">
+        <button class="apply" type="submit" form="search">Appliquer les filtres</button>
+        <div id="facets"></div>
+      </aside>
+
+      <section>
+        <div class="line results-bar">
+          <strong id="status" role="status"></strong>
+          <select id="order" aria-label="Trier par">
+            <option value="relevance">Pertinence</option>
+            <option value="recent">Plus récentes</option>
+            <option value="price_asc">Prix croissant</option>
+            <option value="price_desc">Prix décroissant</option>
+            <option value="distance">Distance</option>
+          </select>
+        </div>
+        <p id="hint" hidden>Les deux moteurs reçoivent les mêmes critères. Cochez les annonces pertinentes parmi les cinq premières de chaque colonne. Les places manquantes comptent pour zéro. Avec un rayon, MongoDB filtre le texte par expression régulière et trie par distance.</p>
+        <div id="results"></div>
+        <div id="pages" class="line"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Modale de publication -->
+  <div id="publish-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="publish-title" aria-hidden="true">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <small class="modal-kicker">NOUVELLE ANNONCE</small>
+          <h2 id="publish-title">Publier une annonce</h2>
+        </div>
+        <button id="close-publish" type="button" class="modal-close" aria-label="Fermer la fenêtre">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <form id="publish-form" class="modal-form">
+        <div class="modal-body">
+          <div id="publish-feedback" class="feedback" role="alert" hidden></div>
+
+          <div class="form-grid">
+            <div class="field field-full">
+              <label for="pub-title">Titre de l’annonce *</label>
+              <input id="pub-title" name="title" type="text" maxlength="160" required placeholder="Ex. Peugeot 208 2020 Essence">
+            </div>
+
+            <div class="field">
+              <label for="pub-category">Catégorie *</label>
+              <select id="pub-category" name="category" required>
+                <option value="voitures">Voitures</option>
+                <option value="telephones">Téléphones</option>
+                <option value="emploi">Emploi</option>
+                <option value="meubles">Meubles</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="pub-price">Prix (DH) *</label>
+              <input id="pub-price" name="price" type="number" min="0" step="1" required placeholder="Ex. 125000">
+            </div>
+
+            <div class="field">
+              <label for="pub-city">Ville *</label>
+              <select id="pub-city" name="city" required></select>
+            </div>
+
+            <div class="field">
+              <div class="field-label-row">
+                <label for="pub-lat">Coordonnées GPS</label>
+                <button id="publish-gps" type="button" class="link-btn">◎ Ma position</button>
+              </div>
+              <div class="pair">
+                <input id="pub-lat" name="lat" type="number" step="any" min="-90" max="90" required placeholder="Latitude" aria-label="Latitude">
+                <input id="pub-lon" name="lon" type="number" step="any" min="-180" max="180" required placeholder="Longitude" aria-label="Longitude">
+              </div>
+            </div>
+
+            <div class="field field-full">
+              <label for="pub-description">Description *</label>
+              <textarea id="pub-description" name="description" rows="4" maxlength="2000" required placeholder="Décrivez l’état, les caractéristiques et la disponibilité…"></textarea>
+            </div>
+          </div>
+
+          <fieldset class="attrs-box">
+            <legend id="attrs-legend">Caractéristiques</legend>
+            <div id="dynamic-attributes" class="form-grid"></div>
+          </fieldset>
+        </div>
+
+        <div class="modal-footer">
+          <button id="cancel-publish" type="button" class="btn-secondary">Annuler</button>
+          <button id="submit-publish" type="submit" class="primary">Publier l’annonce</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
 </html>
