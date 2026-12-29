@@ -4,13 +4,12 @@ from elasticsearch import Elasticsearch
 from elasticsearch.helpers import streaming_bulk
 
 
-# Configuration
-MONGO_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
-ES_URL = "http://localhost:9200"
+if __package__:
+    from .settings import DB_NAME, ES_URL, INDEX_NAME, MONGO_URI, source
+else:
+    from settings import DB_NAME, ES_URL, INDEX_NAME, MONGO_URI, source
 
-DB_NAME = "petites_annonces"
-INDEX_NAME = "listings"
-BATCH_SIZE = 1000
+BATCH_SIZE = 200
 
 
 # Connexion aux deux bases
@@ -30,28 +29,11 @@ def generate_actions():
 
     for doc in collection.find().batch_size(BATCH_SIZE):
 
-        # Récupérer et retirer l'identifiant MongoDB
-        doc_id = str(doc.pop("_id"))
-
-        # Convertir l'identifiant du vendeur
-        if "seller_id" in doc:
-            doc["seller_id"] = str(doc["seller_id"])
-
-        # Transformer les coordonnées géographiques
-        if "location" in doc:
-            lon, lat = doc["location"]["coordinates"]
-
-            doc["location"] = {
-                "lon": lon,
-                "lat": lat
-            }
-
-        # Préparer l'action Elasticsearch
         yield {
             "_op_type": "index",
             "_index": INDEX_NAME,
-            "_id": doc_id,
-            "_source": doc
+            "_id": str(doc["_id"]),
+            "_source": source(doc)
         }
 
 
@@ -72,14 +54,14 @@ def bulk_sync():
     if not es.indices.exists(index=INDEX_NAME):
         raise RuntimeError("Créer d'abord l'index listings")
 
+    # Conserver le point de départ avant de lire le premier lot.
+    initial_time = mongo_client.admin.command("hello")["operationTime"]
     # Nombre de documents MongoDB
     total = collection.count_documents({})
 
     print(f"Annonces MongoDB : {total}")
 
-    if total == 0:
-        print("Aucune annonce à synchroniser")
-        return
+
 
     start = time.perf_counter()
 
@@ -91,6 +73,7 @@ def bulk_sync():
         es,
         generate_actions(),
         chunk_size=BATCH_SIZE,
+        max_chunk_bytes=512 * 1024,
         raise_on_error=False,
         max_retries=3
     ):
@@ -105,7 +88,7 @@ def bulk_sync():
 
         processed = success + failed
 
-        if processed % BATCH_SIZE == 0:
+        if processed % 1000 == 0:
             print(f"Progression : {processed}/{total}")
 
     # Rendre les documents recherchables
@@ -123,8 +106,13 @@ def bulk_sync():
     print(f"Documents Elasticsearch : {es_count}")
     print(f"Durée : {elapsed:.2f} secondes")
 
-    if failed or success != total or es_count != total:
+    if failed:
         raise RuntimeError("Synchronisation à vérifier")
+    if success != total or es_count != total:
+        print("Écart de volumes : vérifier les écritures concurrentes ou les anciens documents.")
+    db.sync_state.update_one(
+        {"_id": INDEX_NAME}, {"$setOnInsert": {"start": initial_time}}, upsert=True
+    )
 
 
 if __name__ == "__main__":

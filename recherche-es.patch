@@ -1,0 +1,881 @@
+diff --git a/README.md b/README.md
+index 763c077..3080cc1 100644
+--- a/README.md
++++ b/README.md
+@@ -31,12 +31,73 @@ docker compose up -d
+ * Kibana : http://localhost:5601
+ * MongoDB : mongodb://localhost:27017/?replicaSet=rs0
+ 
+-## 🎯 Fonctionnalités prévues
+-
+-- [x] Infrastructure Docker (MongoDB Replica Set + Elasticsearch + Kibana)
+-- [ ] Modèle polymorphe (Voitures, Téléphones, Emploi, Meubles)
+-- [ ] Génération de 50 000 annonces réalistes
+-- [ ] Synchronisation MongoDB → Elasticsearch (Bulk + Change Streams)
+-- [ ] Analyseur français + recherche avancée (prix, ville, rayon km, facettes)
+-- [ ] Comparateur de pertinence et de latence (MongoDB `$text` vs Elasticsearch)
+----
++## Recherche et comparaison
++
++Depuis la racine, avec Python 3.10 ou supérieur et Docker Desktop en mode Linux.
++Les scripts Python tournent sur Windows. Les variables MONGO_URI et ES_URL permettent
++de remplacer les adresses locales dans backend/scripts/settings.py.
++
++```powershell
++docker compose up -d
++docker compose ps -a
++.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
++docker exec annonces_mongo mongosh --quiet --eval "db.getSiblingDB('petites_annonces').listings.countDocuments({})"
++```
++
++Attendre les services sains et rs0 PRIMARY. Un arrêt de mongo-init avec le code 0 est normal.
++Si la base est neuve et jetable, générer les annonces avec
++`python backend/scripts/seed_mongo.py` dans le venv. **Ce script efface users, messages et listings.**
++Conserver les données existantes si elles sont déjà chargées.
++
++### Première synchronisation
++
++Arrêter toute autre instance du consommateur avant un Bulk. Pour une première installation,
++utiliser un index vide ou les mêmes identifiants MongoDB. Le Bulk remplace les documents
++de même identifiant et ne supprime jamais les anciens identifiants orphelins.
++
++```powershell
++.\.venv\Scripts\python.exe backend/scripts/create_index.py
++.\.venv\Scripts\python.exe backend/scripts/bulk_sync.py
++.\.venv\Scripts\python.exe backend/scripts/change_stream.py
++```
++
++Laisser le dernier processus actif. Dans un deuxième terminal à la racine, lancer
++`.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload`.
++Ouvrir [la recherche](http://127.0.0.1:8000/recherche/) ou [Swagger](http://127.0.0.1:8000/docs).
++Aux prochains démarrages, relancer Docker, le consommateur et FastAPI. Le Bulk est inutile
++si le checkpoint est valide et que l'index existe toujours.
++
++Le premier Bulk enregistre dans petites_annonces.sync_state une heure MongoDB prise avant la lecture.
++Le consommateur reprend depuis cette heure puis depuis le dernier jeton validé. Une écriture
++rejouée conserve le même identifiant. Les suppressions répétées sont tolérées.
++En cas d'expiration de l'oplog, de recréation de la collection ou de remplacement du jeu de données,
++arrêter les écritures et le consommateur, sauvegarder les données, reconstruire un index
++listings vide avec le mapping fourni et réinitialiser uniquement le document sync_state
++d'identifiant listings avant de refaire la première synchronisation. Ne pas effacer le volume MongoDB.
++
++### Contrôles
++
++Dans un troisième terminal avec le venv activé, exécuter les commandes suivantes.
++
++```powershell
++python backend/scripts/check_sync.py
++python backend/scripts/benchmark.py
++python -m pip install httpx==0.28.1
++python -m unittest discover -s tests -v
++```
++
++Le premier contrôle crée une annonce temporaire via FastAPI, vérifie sa visibilité et son prix
++dans Elasticsearch, puis supprime uniquement cet identifiant et vérifie sa disparition.
++Les tests unitaires simulent les deux bases. Dans Kibana, vérifier aussi `GET /listings/_count`
++et comparer quelques identifiants avec MongoDB après rattrapage des événements.
++
++### Requêtes et mesures
++
++- `GET /api/search/es?q=Renaut&category=voitures&city=Fès&min_price=50000&with_facets=true`
++- `GET /api/search/es?lat=34.0331&lon=-5.0003&radius_km=20&sort=distance`
++- Les attributs se filtrent avec `facet=brand:Renault` pour les voitures. Répéter le paramètre pour combiner des attributs. Les facettes sont calculées après filtrage.
++- Le titre compte triple. Le texte utilise french_custom et la tolérance AUTO. Les villes sont des mots-clés exacts. Le tri accepte relevance, recent, price_asc, price_desc et distance.
++- count désigne la taille de la page et total le nombre de résultats Elasticsearch. Pagination limitée aux 10 000 premiers résultats.
++- Le comparateur applique les critères communs et désactive les facettes spécifiques. Chaque durée est mesurée par le backend sur une requête. Utiliser le benchmark répété pour étudier la latence.
++- Évaluer chaque moteur sur la même intention en cochant les annonces pertinentes. La précision à 5 vaut le nombre de cases cochées divisé par cinq. Elle est provisoire tant que la notation est incomplète. Un changement de recherche réinitialise les notes.
++- Avec un rayon, MongoDB applique une expression régulière après la recherche géographique. Comparer la recherche textuelle seule pour isoler l'index MongoDB text.
+diff --git a/backend/main.py b/backend/main.py
+index 45c4b0c..5329523 100644
+--- a/backend/main.py
++++ b/backend/main.py
+@@ -1,3 +1,8 @@
++import re
++from pathlib import Path
++from fastapi.staticfiles import StaticFiles
++from .search import router
++from .scripts.settings import MONGO_URI, DB_NAME
+ import time
+ from datetime import datetime, timezone
+ from typing import Optional, Dict, Any
+@@ -19,9 +24,10 @@ app.add_middleware(
+     allow_headers=["*"],
+ )
+ 
+-MONGO_URI = "mongodb://localhost:27017/?replicaSet=rs0"
+-client = MongoClient(MONGO_URI)
+-db = client["petites_annonces"]
++app.include_router(router)
++app.mount("/recherche", StaticFiles(directory=Path(__file__).with_name("web"), html=True), name="recherche")
++client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
++db = client[DB_NAME]
+ 
+ 
+ # --- Utilitaires ---
+@@ -85,7 +91,7 @@ class MessageCreate(BaseModel):
+ 
+ @app.get("/")
+ def root():
+-    return {"status": "API Petites Annonces en ligne", "docs": "/docs"}
++    return {"status": "API Petites Annonces en ligne", "docs": "/docs", "recherche": "/recherche/"}
+ 
+ 
+ 
+@@ -230,7 +236,7 @@ def search_mongo(
+     lon: Optional[float] = None,
+     lat: Optional[float] = None,
+     radius_km: Optional[float] = None,
+-    limit: int = 20,
++    limit: int = Query(20, ge=1, le=100),
+ ):
+     start = time.perf_counter()
+ 
+@@ -262,8 +268,8 @@ def search_mongo(
+             pipeline.append({
+                 "$match": {
+                     "$or": [
+-                        {"title": {"$regex": q, "$options": "i"}},
+-                        {"description": {"$regex": q, "$options": "i"}},
++                        {"title": {"$regex": re.escape(q), "$options": "i"}},
++                        {"description": {"$regex": re.escape(q), "$options": "i"}},
+                     ]
+                 }
+             })
+@@ -288,4 +294,4 @@ def search_mongo(
+         "elapsed_ms": elapsed_ms,
+         "count": len(results),
+         "results": results,
+-    }
+\ No newline at end of file
++    }
+diff --git a/backend/scripts/bulk_sync.py b/backend/scripts/bulk_sync.py
+index 50d16f1..aa36da8 100644
+--- a/backend/scripts/bulk_sync.py
++++ b/backend/scripts/bulk_sync.py
+@@ -4,12 +4,11 @@ from elasticsearch import Elasticsearch
+ from elasticsearch.helpers import streaming_bulk
+ 
+ 
+-# Configuration
+-MONGO_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
+-ES_URL = "http://localhost:9200"
++if __package__:
++    from .settings import DB_NAME, ES_URL, INDEX_NAME, MONGO_URI, source
++else:
++    from settings import DB_NAME, ES_URL, INDEX_NAME, MONGO_URI, source
+ 
+-DB_NAME = "petites_annonces"
+-INDEX_NAME = "listings"
+ BATCH_SIZE = 1000
+ 
+ 
+@@ -30,28 +29,11 @@ def generate_actions():
+ 
+     for doc in collection.find().batch_size(BATCH_SIZE):
+ 
+-        # Récupérer et retirer l'identifiant MongoDB
+-        doc_id = str(doc.pop("_id"))
+-
+-        # Convertir l'identifiant du vendeur
+-        if "seller_id" in doc:
+-            doc["seller_id"] = str(doc["seller_id"])
+-
+-        # Transformer les coordonnées géographiques
+-        if "location" in doc:
+-            lon, lat = doc["location"]["coordinates"]
+-
+-            doc["location"] = {
+-                "lon": lon,
+-                "lat": lat
+-            }
+-
+-        # Préparer l'action Elasticsearch
+         yield {
+             "_op_type": "index",
+             "_index": INDEX_NAME,
+-            "_id": doc_id,
+-            "_source": doc
++            "_id": str(doc["_id"]),
++            "_source": source(doc)
+         }
+ 
+ 
+@@ -72,14 +54,14 @@ def bulk_sync():
+     if not es.indices.exists(index=INDEX_NAME):
+         raise RuntimeError("Créer d'abord l'index listings")
+ 
++    # Conserver le point de départ avant de lire le premier lot.
++    initial_time = mongo_client.admin.command("hello")["operationTime"]
+     # Nombre de documents MongoDB
+     total = collection.count_documents({})
+ 
+     print(f"Annonces MongoDB : {total}")
+ 
+-    if total == 0:
+-        print("Aucune annonce à synchroniser")
+-        return
++
+ 
+     start = time.perf_counter()
+ 
+@@ -123,8 +105,13 @@ def bulk_sync():
+     print(f"Documents Elasticsearch : {es_count}")
+     print(f"Durée : {elapsed:.2f} secondes")
+ 
+-    if failed or success != total or es_count != total:
++    if failed:
+         raise RuntimeError("Synchronisation à vérifier")
++    if success != total or es_count != total:
++        print("Écart de volumes : vérifier les écritures concurrentes ou les anciens documents.")
++    db.sync_state.update_one(
++        {"_id": INDEX_NAME}, {"$setOnInsert": {"start": initial_time}}, upsert=True
++    )
+ 
+ 
+ if __name__ == "__main__":
+@@ -132,4 +119,4 @@ if __name__ == "__main__":
+         bulk_sync()
+     finally:
+         mongo_client.close()
+-        es.close()
+\ No newline at end of file
++        es.close()
+diff --git a/backend/scripts/change_stream.py b/backend/scripts/change_stream.py
+new file mode 100644
+index 0000000..a2a7608
+--- /dev/null
++++ b/backend/scripts/change_stream.py
+@@ -0,0 +1,70 @@
++"""Un seul consommateur par index. Le checkpoint reste dans le volume MongoDB."""
++import time
++from elasticsearch import Elasticsearch, ApiError
++from elastic_transport import TransportError
++from pymongo import MongoClient
++from pymongo.errors import ConnectionFailure
++if __package__:
++    from .settings import DB_NAME, ES_URL, INDEX_NAME, MONGO_URI, source
++else:
++    from settings import DB_NAME, ES_URL, INDEX_NAME, MONGO_URI, source
++
++
++def apply_event(es, event):
++    op = event["operationType"]
++    if op not in ("insert", "update", "replace", "delete"):
++        raise RuntimeError(f"Collection modifiée ({op}). Vérifier la source et reconstruire l'index.")
++    key = str(event["documentKey"]["_id"])
++    doc = event.get("fullDocument")
++    if op == "delete" or (op == "update" and doc is None):
++        # updateLookup peut être vide si une suppression a déjà eu lieu.
++        result = es.options(ignore_status=404).delete(index=INDEX_NAME, id=key)
++        if result.get("result") not in ("deleted", "not_found"):
++            raise RuntimeError("Index indisponible pendant la suppression")
++    else:
++        es.index(index=INDEX_NAME, id=key, document=source(doc))
++
++
++def consume(db, es):
++    if not es.indices.exists(index=INDEX_NAME):
++        raise RuntimeError("Créer l'index et lancer le Bulk avant l'écoute.")
++    state = db.sync_state
++    key = {"_id": INDEX_NAME}
++    saved = state.find_one(key)
++    if not saved:
++        raise RuntimeError("Lancer bulk_sync.py une première fois pour initialiser la reprise.")
++    resume = ({"resume_after": saved["token"]} if "token" in saved
++              else {"start_at_operation_time": saved["start"]})
++    with db.listings.watch(full_document="updateLookup", **resume) as stream:
++        print("Écoute de listings active", flush=True)
++        last = saved.get("token")
++        checkpoint_time = time.monotonic()
++        while stream.alive:
++            event = stream.try_next()
++            if event:
++                apply_event(es, event)
++                print(event["operationType"], event["documentKey"]["_id"], flush=True)
++            token = stream.resume_token
++            if token and token != last and (event or time.monotonic() - checkpoint_time > 30):
++                state.replace_one(key, {**key, "token": token}, upsert=True)
++                last, checkpoint_time = token, time.monotonic()
++    raise RuntimeError("Flux invalidé. Vérifier la collection MongoDB.")
++
++
++def main():
++    with MongoClient(MONGO_URI) as mongo, Elasticsearch(ES_URL) as es:
++        while True:
++            try:
++                consume(mongo[DB_NAME], es)
++            except (ConnectionFailure, TransportError, ApiError) as exc:
++                if isinstance(exc, ApiError) and exc.status_code not in (429, 502, 503, 504):
++                    raise
++                print("Connexion interrompue, reprise dans 5 s", exc, flush=True)
++                time.sleep(5)
++
++
++if __name__ == "__main__":
++    try:
++        main()
++    except KeyboardInterrupt:
++        print("Écoute arrêtée")
+diff --git a/backend/scripts/check_sync.py b/backend/scripts/check_sync.py
+new file mode 100644
+index 0000000..e6010ca
+--- /dev/null
++++ b/backend/scripts/check_sync.py
+@@ -0,0 +1,46 @@
++"""Contrôle local. Crée une seule annonce et la supprime par son identifiant."""
++import time
++import uuid
++import requests
++
++BASE = "http://127.0.0.1:8000/api"
++
++
++def call(method, path, **kwargs):
++    response = requests.request(method, BASE + path, timeout=12, **kwargs)
++    response.raise_for_status()
++    return response.json()
++
++
++def wait_for(key, term, expected):
++    deadline = time.monotonic() + 30
++    while time.monotonic() < deadline:
++        hits = call("GET", "/search/es", params={"q": term, "category": "voitures"})["results"]
++        row = next((hit for hit in hits if hit["_id"] == key), None)
++        if (row is None and expected is None) or (row and row["price"] == expected):
++            return
++        time.sleep(0.5)
++    raise TimeoutError(f"État attendu introuvable pour {key}. Vérifier le processus Change Streams.")
++
++
++def main():
++    term = uuid.uuid4().hex
++    payload = dict(title="Test " + term, description=term, city="Fès", price=120000,
++                   category="voitures", lat=34.0331, lon=-5.0003, attributes={"brand": "Test"})
++    key = call("POST", "/listings", json=payload)["id"]
++    print("ID temporaire", key)
++    path = "/listings/" + key
++    try:
++        wait_for(key, term, 120000)
++        print("Insertion OK")
++        call("PUT", path, json={"price": 118000})
++        wait_for(key, term, 118000)
++        print("Modification OK")
++    finally:
++        call("DELETE", path)
++    wait_for(key, term, None)
++    print("Suppression OK")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/backend/scripts/create_index.py b/backend/scripts/create_index.py
+index c7f6fcd..5617397 100644
+--- a/backend/scripts/create_index.py
++++ b/backend/scripts/create_index.py
+@@ -2,10 +2,12 @@ import json
+ from pathlib import Path
+ from elasticsearch import Elasticsearch
+ 
+-# Connexion à Elasticsearch
+-es = Elasticsearch("http://localhost:9200")
++if __package__:
++    from .settings import ES_URL, INDEX_NAME
++else:
++    from settings import ES_URL, INDEX_NAME
+ 
+-INDEX_NAME = "listings"
++es = Elasticsearch(ES_URL)
+ 
+ # Chemin vers le fichier de configuration
+ MAPPING_PATH = (
+@@ -46,4 +48,4 @@ def create_index():
+ 
+ 
+ if __name__ == "__main__":
+-    create_index()
+\ No newline at end of file
++    create_index()
+diff --git a/backend/scripts/seed_mongo.py b/backend/scripts/seed_mongo.py
+index da78947..65bc80a 100644
+--- a/backend/scripts/seed_mongo.py
++++ b/backend/scripts/seed_mongo.py
+@@ -6,9 +6,10 @@ from pymongo import MongoClient, GEOSPHERE, TEXT, ASCENDING
+ 
+ fake = Faker("fr_FR")
+ 
+-# Connexion au Replica Set lancé via Docker Compose
+-MONGO_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
+-DB_NAME = "petites_annonces"
++if __package__:
++    from .settings import DB_NAME, MONGO_URI
++else:
++    from settings import DB_NAME, MONGO_URI
+ 
+ # Villes avec coordonnées réelles [longitude, latitude]
+ CITIES = [
+@@ -214,4 +215,4 @@ def main():
+ 
+ 
+ if __name__ == "__main__":
+-    main()
+\ No newline at end of file
++    main()
+diff --git a/backend/scripts/settings.py b/backend/scripts/settings.py
+new file mode 100644
+index 0000000..ff29396
+--- /dev/null
++++ b/backend/scripts/settings.py
+@@ -0,0 +1,17 @@
++import os
++
++MONGO_URI = os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true")
++ES_URL = os.getenv("ES_URL", "http://127.0.0.1:9200")
++DB_NAME = "petites_annonces"
++INDEX_NAME = "listings"
++
++
++def source(doc):
++    data = dict(doc)
++    data.pop("_id")
++    if data.get("seller_id") is not None:
++        data["seller_id"] = str(data["seller_id"])
++    if data.get("location"):
++        lon, lat = data["location"]["coordinates"]
++        data["location"] = {"lon": lon, "lat": lat}
++    return data
+diff --git a/backend/search.py b/backend/search.py
+new file mode 100644
+index 0000000..15c5a13
+--- /dev/null
++++ b/backend/search.py
+@@ -0,0 +1,85 @@
++import time
++from typing import Literal
++from elasticsearch import Elasticsearch, ApiError
++from elastic_transport import TransportError
++from fastapi import APIRouter, HTTPException, Query
++from .scripts.settings import ES_URL, INDEX_NAME
++
++router = APIRouter()
++es = Elasticsearch(ES_URL, request_timeout=8, max_retries=0)
++FACETS = {
++    "voitures": ["brand", "fuel", "transmission", "year"],
++    "telephones": ["brand", "storage_gb", "condition"],
++    "meubles": ["material", "furniture_type", "condition"],
++    "emploi": ["sector", "contract_type", "remote"],
++}
++
++
++@router.get("/api/search/es")
++def search_es(
++    q: str = Query("", max_length=200), category: str = "", city: str = "",
++    min_price: int | None = Query(None, ge=0), max_price: int | None = Query(None, ge=0),
++    lon: float | None = Query(None, ge=-180, le=180),
++    lat: float | None = Query(None, ge=-90, le=90),
++    radius_km: float | None = Query(None, gt=0, le=20000),
++    limit: int = Query(20, ge=1, le=100), page: int = Query(1, ge=1),
++    sort: Literal["relevance", "recent", "price_asc", "price_desc", "distance"] = "relevance",
++    facet: list[str] = Query(default=[]), with_facets: bool = False,
++):
++    start = time.perf_counter()
++    point = {"lon": lon, "lat": lat}
++    if (lon is None) != (lat is None) or ((radius_km or sort == "distance") and lat is None):
++        raise HTTPException(422, "Indiquer longitude et latitude.")
++    if min_price is not None and max_price is not None and min_price > max_price:
++        raise HTTPException(422, "Prix minimum supérieur au maximum.")
++    if page * limit > 10000:
++        raise HTTPException(422, "Affiner les filtres au-delà de 10 000 résultats.")
++    fields = {"category": "category", "city": "city"}
++    fields.update({k: "attributes." + k for k in FACETS.get(category, [])})
++    filters = [{"term": {k: v}} for k, v in (("city", city), ("category", category)) if v]
++    for item in facet:
++        key, sep, value = item.partition(":")
++        if key not in FACETS.get(category, []) or not sep or not value:
++            raise HTTPException(422, "Facette invalide pour cette catégorie.")
++        filters.append({"term": {fields[key]: value}})
++    bounds = {k: v for k, v in (("gte", min_price), ("lte", max_price)) if v is not None}
++    if bounds:
++        filters.append({"range": {"price": bounds}})
++    if radius_km:
++        filters.append({"geo_distance": {"distance": f"{radius_km}km", "location": point}})
++    query = {"filter": filters}
++    if q.strip():
++        query["must"] = [{"multi_match": {
++            "query": q.strip(), "fields": ["title^3", "description"],
++            "fuzziness": "AUTO", "minimum_should_match": "75%"
++        }}]
++    orders = {
++        "recent": {"created_at": "desc"}, "price_asc": {"price": "asc"},
++        "price_desc": {"price": "desc"},
++        "distance": {"_geo_distance": {"location": point, "order": "asc", "unit": "m"}},
++        "relevance": "_score" if q.strip() else {"created_at": "desc"}
++    }
++    args = dict(index=INDEX_NAME, query={"bool": query}, size=limit, from_=(page-1)*limit,
++                sort=[orders[sort]], track_total_hits=True, allow_partial_search_results=False)
++    if with_facets:
++        args["aggs"] = {k: {"terms": {"field": field, "size": 30}} for k, field in fields.items()}
++    if q.strip():
++        args["highlight"] = {"fields": {"title": {"number_of_fragments": 0},
++                                       "description": {"number_of_fragments": 1}},
++                             "pre_tags": ["<mark>"], "post_tags": ["</mark>"]}
++    try:
++        data = es.search(**args)
++    except (ApiError, TransportError) as exc:
++        raise HTTPException(503, "Vérifier Elasticsearch et le mapping de listings.") from exc
++    results = []
++    for hit in data["hits"]["hits"]:
++        row = {**hit["_source"], "_id": hit["_id"], "score": hit.get("_score"),
++               "highlight": hit.get("highlight", {})}
++        if sort == "distance":
++            row["distance_m"] = hit["sort"][0]
++        results.append(row)
++    facets = {k: [{"value": b.get("key_as_string", str(b["key"])), "count": b["doc_count"]}
++                  for b in agg["buckets"]] for k, agg in data.get("aggregations", {}).items()}
++    return {"engine": "elasticsearch", "elapsed_ms": round((time.perf_counter()-start)*1000, 2),
++            "count": len(results), "total": data["hits"]["total"]["value"],
++            "results": results, "facets": facets, "page": page}
+diff --git a/backend/web/app.js b/backend/web/app.js
+new file mode 100644
+index 0000000..0647d13
+--- /dev/null
++++ b/backend/web/app.js
+@@ -0,0 +1,173 @@
++const $ = id => document.getElementById(id);
++const form = $('search'), fields = form.elements;
++const labels = {category:'Catégorie', city:'Ville', brand:'Marque', fuel:'Carburant',
++  transmission:'Boîte', year:'Année', storage_gb:'Stockage (Go)', condition:'État',
++  material:'Matière', furniture_type:'Meuble', sector:'Secteur', contract_type:'Contrat',
++  remote:'Télétravail', voitures:'Voitures', telephones:'Téléphones', emploi:'Emploi',
++  meubles:'Meubles', true:'Oui', false:'Non'};
++for (const city of ['Agadir','Casablanca','Fès','Marrakech','Meknès','Oujda','Rabat','Tanger'])
++  fields.city.add(new Option(city,city));
++let comparing = false, selected = {}, version = 0;
++function node(tag,text='',style=''){
++  const el = document.createElement(tag);
++  el.textContent = text;
++  el.className = style;
++  return el;
++}
++function button(text, action, style=''){
++  const el = node('button',text,style);
++  el.onclick = action;
++  return el;
++}
++function highlighted(tag, row, key){
++  const el = node(tag);
++  const fragment = row.highlight?.[key]?.[0];
++  if (!fragment) el.textContent = row[key];
++  else fragment.split(/(<mark>.*?<\/mark>)/gs).forEach(part => {
++    el.append(part.startsWith('<mark>') ? node('mark',part.slice(6,-7)) : document.createTextNode(part));
++  });
++  return el;
++}
++function card(row){
++  const item = node('article'), meta = node('div','','line');
++  const dist = Number.isFinite(row.distance_m) ? ' · '+(row.distance_m/1000).toFixed(1)+' km' : '';
++  meta.append(node('span', labels[row.category] || row.category,'tag'), node('span',row.city+dist));
++  item.append(meta, highlighted('h2',row,'title'), highlighted('p',row,'description'),
++    node('strong',Number(row.price).toLocaleString('fr-FR')+' DH','price'));
++  const details = node('details');
++  details.append(node('summary','Détails'),node('p',row.description),node('p',Object.entries(row.attributes||{})
++    .map(([k,v]) => (labels[k] || k)+' · '+(labels[v] || v)).join('\n')));
++  item.append(details);
++  return item;
++}
++function facets(data){
++  const root = $('facets');
++  root.replaceChildren();
++  for (const [key,value] of Object.entries(selected)){
++    root.append(button(labels[key]+' · '+(labels[value]||value)+' ×',()=>{
++      delete selected[key]; run();
++    },'selected'));
++  }
++  for (const [key,buckets] of Object.entries(data)){
++    if (!buckets.length || selected[key] || (fields[key] && fields[key].value)) continue;
++    root.append(node('h3',labels[key]));
++    for (const {value,count} of buckets){
++      const b = button(labels[value] || value,()=>{
++        if (key==='category' || key==='city'){
++          if (key==='category') selected={};
++          if (![...fields[key].options].some(o=>o.value===value)) fields[key].add(new Option(value,value));
++          fields[key].value=value;
++        } else selected[key]=value;
++        run();
++      },'bucket');
++      b.append(node('span',count));
++      root.append(b);
++    }
++  }
++}
++async function request(engine,params){
++  const res = await fetch('/api/search/'+engine+'?'+params);
++  if (!res.ok){
++    const err = await res.json().catch(()=>({}));
++    throw Error(typeof err.detail==='string' ? err.detail : 'Erreur '+res.status+' · Vérifiez les filtres et la connexion.');
++  }
++  return res.json();
++}
++function panel(name,outcome){
++  const col=node('section','','panel');
++  col.append(node('h2',name));
++  if (outcome.status==='rejected'){
++    col.append(node('p',outcome.reason.message));
++    return col;
++  }
++  const data=outcome.value, score=node('strong');
++  col.append(node('p',data.elapsed_ms+' ms · '+data.count+' résultat(s) affiché(s)'),score);
++  function update(){
++    score.textContent='Précision à 5 · '+col.querySelectorAll(':checked').length*20+' %';
++  }
++  for (const row of data.results){
++    const el=card(row), label=node('label'), check=node('input');
++    check.type='checkbox';
++    check.onchange=update;
++    label.append(check,' Pertinente');
++    el.append(label);
++    col.append(el);
++  }
++  update();
++  return col;
++}
++async function run(page=1){
++  const id=++version, p=new URLSearchParams();
++  for (const [k,v] of new FormData(form)) if (v.trim()) p.set(k,v.trim());
++  const root=$('results'), status=$('status');
++  root.replaceChildren();
++  $('pages').replaceChildren();
++  $('facets').replaceChildren();
++  status.textContent='Recherche…';
++  try {
++    if (p.has('lon')!==p.has('lat') || (p.has('radius_km') && !p.has('lon')))
++      throw Error('Indiquez latitude et longitude pour le rayon.');
++    if (p.has('min_price') && p.has('max_price') && +p.get('min_price')>+p.get('max_price'))
++      throw Error('Le minimum dépasse le maximum.');
++    if (comparing){
++      p.set('limit',5);
++      const other=new URLSearchParams(p);
++      if (p.has('radius_km')) other.set('sort','distance');
++      const pair=await Promise.allSettled([request('mongo',p),request('es',other)]);
++      if (id!==version) return;
++      status.textContent='Comparaison des cinq premiers résultats';
++      root.append(panel('MongoDB',pair[0]),panel('Elasticsearch',pair[1]));
++      return;
++    }
++    for (const [k,v] of Object.entries(selected)) p.append('facet',k+':'+v);
++    p.set('sort',$('order').value);
++    p.set('limit',10);
++    p.set('page',page);
++    p.set('with_facets','true');
++    const data=await request('es',p);
++    if (id!==version) return;
++    status.textContent=data.total.toLocaleString('fr-FR')+' annonces · '+data.elapsed_ms+' ms';
++    facets(data.facets);
++    root.append(...data.results.map(card));
++    if (!data.total) root.append(node('p','Aucun résultat. Essayez de retirer un filtre.'));
++    if (data.total>10){
++      const prev=button('← Retour',()=>run(page-1)), next=button('Suite →',()=>run(page+1));
++      prev.disabled=page===1;
++      next.disabled=page*10>=Math.min(10000,data.total);
++      $('pages').append(prev,node('span','Page '+page+' / '+Math.min(1000,Math.ceil(data.total/10))),next);
++      if (data.total>10000) $('pages').append(node('span','Affinez pour explorer au-delà de 10 000 résultats.'));
++    }
++  } catch(err){
++    if (id===version){
++      status.textContent=err.message;
++      if (!comparing) facets({});
++    }
++  }
++}
++function mode(compare){
++  comparing=compare;
++  $('heading').textContent=compare?'MongoDB ou Elasticsearch ?':'Que cherchez-vous ?';
++  $('order').hidden=compare;
++  $('hint').hidden=!compare;
++  $('browse').setAttribute('aria-pressed',String(!compare));
++  $('compare').setAttribute('aria-pressed',String(compare));
++  selected={};
++  run();
++}
++$('browse').onclick=()=>mode(false);
++$('compare').onclick=()=>mode(true);
++form.onsubmit=e=>{e.preventDefault();run();};
++fields.category.onchange=()=>{selected={};run();};
++fields.city.onchange=$('order').onchange=()=>run();
++$('clear').onclick=()=>{form.reset();selected={};$('order').value='relevance';run();};
++$('gps').onclick=()=>{
++  const fail=()=>{$('status').textContent='Position indisponible. Saisissez les coordonnées.';};
++  if (!navigator.geolocation) return fail();
++  navigator.geolocation.getCurrentPosition(({coords})=>{
++    fields.lat.value=coords.latitude;
++    fields.lon.value=coords.longitude;
++    fields.radius_km.value ||= 20;
++    run();
++  },fail,{timeout:8000});
++};
++run();
+diff --git a/backend/web/index.html b/backend/web/index.html
+new file mode 100644
+index 0000000..d9bd5d2
+--- /dev/null
++++ b/backend/web/index.html
+@@ -0,0 +1,36 @@
++<!doctype html>
++<html lang="fr">
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Souk • Annonces au Maroc</title>
++<link rel="stylesheet" href="style.css">
++<header><nav><strong><b>◆</b> souk.</strong><div><button id="browse" aria-pressed="true">Annonces</button><button id="compare" aria-pressed="false">Comparateur</button></div></nav></header>
++<main>
++<section class="hero">
++<small>MAROC &nbsp; / &nbsp; PETITES ANNONCES</small>
++<h1 id="heading">Que cherchez-vous ?</h1>
++<form id="search">
++<input name="q" type="search" maxlength="200" placeholder="Renault Clio, canapé, iPhone…" aria-label="Recherche">
++<select name="category" aria-label="Catégorie"><option value="">Toutes les catégories</option><option value="voitures">Voitures</option><option value="telephones">Téléphones</option><option value="emploi">Emploi</option><option value="meubles">Meubles</option></select>
++<select name="city" aria-label="Ville"><option value="">Toutes les villes</option></select>
++<button class="primary">Rechercher ↗</button>
++</form></section>
++<div class="layout">
++<aside><div class="line"><strong>Filtres</strong><button id="clear">Réinitialiser</button></div>
++<h3>Budget en DH</h3><div class="pair">
++<input form="search" name="min_price" type="number" min="0" placeholder="Min" aria-label="Prix minimum">
++<input form="search" name="max_price" type="number" min="0" placeholder="Max" aria-label="Prix maximum"></div>
++<h3>Autour d’un point</h3>
++<button id="gps">◎ Ma position</button>
++<div class="pair"><input name="lat" form="search" type="number" step="any" min="-90" max="90" placeholder="Latitude" aria-label="Latitude">
++<input name="lon" form="search" type="number" step="any" min="-180" max="180" placeholder="Longitude" aria-label="Longitude"></div>
++<input name="radius_km" form="search" type="number" min="0.1" max="20000" step="any" placeholder="Rayon en km" aria-label="Rayon en kilomètres">
++<button class="apply" form="search">Appliquer les filtres</button>
++<div id="facets"></div></aside>
++<section><div class="line"><strong id="status" role="status"></strong>
++<select id="order" aria-label="Trier par"><option value="relevance">Pertinence</option><option value="recent">Plus récentes</option><option value="price_asc">Prix croissant</option><option value="price_desc">Prix décroissant</option><option value="distance">Distance</option></select></div>
++<p id="hint" hidden>Les deux moteurs reçoivent les mêmes critères. Cochez les annonces pertinentes parmi les cinq premières de chaque colonne. Les places manquantes comptent pour zéro. Avec un rayon, MongoDB filtre le texte par expression régulière et trie par distance.</p>
++<div id="results"></div><div id="pages" class="line"></div></section>
++</div></main>
++<script src="app.js"></script>
++</html>
+diff --git a/backend/web/style.css b/backend/web/style.css
+new file mode 100644
+index 0000000..3452625
+--- /dev/null
++++ b/backend/web/style.css
+@@ -0,0 +1,28 @@
++*{box-sizing:border-box}body{margin:0;background:#f6f6f1;color:#142f2e;font:15px/1.5 system-ui,sans-serif}
++header,aside,article,form{background:white}
++nav,main{max-width:1210px;margin:auto;padding:0 24px}
++nav,.line{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
++nav{min-height:76px}nav strong{font-size:30px;letter-spacing:-2px}b,small,#clear,#gps{color:#b64124}
++button,input,select{font:inherit;color:inherit;border-radius:10px;padding:11px;border:1px solid #d9e1dc;background:white;min-width:0}
++button,select{cursor:pointer}button:hover,button[aria-pressed=true],.selected{background:#d9f2e7}
++button:disabled{opacity:.45;cursor:default}
++nav button,#clear,#gps,.bucket{border:0;font-size:14px;font-weight:600}
++.hero{position:relative;background:#113e38;overflow:hidden;color:white;margin:24px 0 30px;border-radius:22px;padding:34px}
++.hero:before{content:"";position:absolute;inset:0;pointer-events:none;background:repeating-radial-gradient(circle at 88% 95%,transparent 0 26px,#a2e6c832 27px 28px)}
++.hero>*{position:relative}small{color:#adf4ce;font-weight:bold;letter-spacing:2px}
++h1{font-size:clamp(30px,4vw,50px);margin:4px 0 24px;letter-spacing:-1.7px;line-height:1.2}
++form{display:grid;grid-template-columns:2fr 1fr 1fr auto;border-radius:14px;color:#183832;padding:7px;gap:4px}
++form>*{border:0}.primary,.apply{background:#c34424;color:white;font-weight:bold;padding-inline:24px}
++.primary:hover,.apply:hover{background:#993218}
++.layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:26px;margin-bottom:64px}
++aside,article,.panel{border:1px solid #e1e5df;border-radius:16px;padding:18px;align-self:start}
++aside input,aside button{width:100%;margin:4px 0}#clear,#gps{width:auto;padding:5px}
++h3{margin:15px 0 6px;font-size:15px}.bucket{display:flex;justify-content:space-between;text-align:left;margin:0;padding:6px}
++.pair,#results{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
++#results{margin:16px 0;gap:14px}article{overflow-wrap:anywhere}article h2{margin:12px 0 6px;font-size:19px;line-height:1.25}
++article p{color:#556762;margin:8px 0;white-space:pre-line}
++.tag{color:#176650;background:#e2f6ed;padding:4px 9px;border-radius:7px;font-size:13px}
++.price{font-size:21px;color:#b64124}mark{background:#ffe79e}
++.panel{background:#e7ede9;padding:12px}.panel article{margin-top:12px}.panel h2{font-size:18px}label{display:block;margin-top:12px;cursor:pointer}input[type=checkbox]{accent-color:#13775b}
++@media(max-width:850px){form{grid-template-columns:1fr 1fr}.layout{grid-template-columns:1fr}#facets{max-height:240px;overflow:auto}.hero{padding:20px}nav,main{padding:0 12px}}
++@media(max-width:560px){#results,form{grid-template-columns:1fr}nav button{padding:7px}nav strong{font-size:24px}}
+diff --git a/tests/test_search.py b/tests/test_search.py
+new file mode 100644
+index 0000000..85bd217
+--- /dev/null
++++ b/tests/test_search.py
+@@ -0,0 +1,84 @@
++import unittest
++from unittest.mock import Mock, patch
++from bson import ObjectId
++from fastapi.testclient import TestClient
++from backend.main import app
++from backend.scripts.change_stream import apply_event, consume
++from backend.scripts.settings import source
++from backend.scripts.benchmark import SCENARIOS
++
++DOC = {"_id": ObjectId(), "title": "Renault", "seller_id": ObjectId(),
++       "location": {"type": "Point", "coordinates": [-5, 34]}}
++HITS = {"hits": {"total": {"value": 42}, "hits": [
++    {"_id": str(DOC["_id"]), "_source": source(DOC), "sort": [123],
++     "highlight": {"title": ["<mark>Renault</mark>"]}}]},
++    "aggregations": {"brand": {"buckets": [{"key": "Renault", "doc_count": 42}]}}}
++
++
++class Search(unittest.TestCase):
++    def setUp(self):
++        self.api = TestClient(app)
++
++    @patch("backend.search.es.search", return_value=HITS)
++    def test_benchmark(self, search):
++        for scenario in SCENARIOS:
++            r = self.api.get("/api/search/es", params=scenario["params"])
++            self.assertEqual(r.status_code, 200, r.text)
++            self.assertEqual(r.json()["count"], 1)
++            self.assertEqual(r.json()["total"], 42)
++            self.assertIn("elapsed_ms", r.json())
++        filters = search.call_args.kwargs["query"]["bool"]["filter"]
++        self.assertTrue(any("geo_distance" in item for item in filters))
++
++    @patch("backend.search.es.search", return_value=HITS)
++    def test_facets(self, search):
++        r = self.api.get("/api/search/es?q=Renaut&category=voitures&facet=brand:Renault"
++                         "&with_facets=true&page=2&sort=distance&lon=-5&lat=34")
++        self.assertEqual(r.json()["results"][0]["distance_m"], 123)
++        self.assertEqual(r.json()["facets"]["brand"][0]["count"], 42)
++        args = search.call_args.kwargs
++        self.assertEqual(args["from_"], 20)
++        self.assertIn("brand", args["aggs"])
++        self.assertEqual(args["query"]["bool"]["must"][0]["multi_match"]["fuzziness"], "AUTO")
++
++    def test_invalid(self):
++        for params in ("radius_km=10", "lat=95", "min_price=8&max_price=2",
++                       "facet=unknown:1", "limit=0", "page=99999", "sort=distance"):
++            self.assertEqual(self.api.get("/api/search/es?"+params).status_code, 422)
++
++    def test_page(self):
++        self.assertEqual(self.api.get("/recherche/").status_code, 200)
++
++
++class Sync(unittest.TestCase):
++    def test_writes_and_delete(self):
++        es = Mock()
++        event = {"documentKey": {"_id": DOC["_id"]}, "fullDocument": DOC}
++        for op in ("insert", "replace", "update"):
++            apply_event(es, dict(event, operationType=op))
++            es.index.assert_called_with(index="listings", id=str(DOC["_id"]), document=source(DOC))
++        self.assertEqual(source(DOC)["location"], {"lon": -5, "lat": 34})
++        es.options.return_value.delete.return_value = {"result": "not_found"}
++        apply_event(es, dict(event, operationType="delete"))
++        es.options.return_value.delete.assert_called_once()
++
++    def test_resume(self):
++        from unittest.mock import MagicMock
++        db, es = MagicMock(), Mock()
++        db.sync_state.find_one.return_value = {"token": {"_data": "old"}}
++        stream = db.listings.watch.return_value.__enter__.return_value
++        stream.resume_token = {"_data": "new"}
++        stream.try_next.side_effect = [{"documentKey": {"_id": DOC["_id"]},
++                                       "operationType": "insert", "fullDocument": DOC}, KeyboardInterrupt]
++        es.index.side_effect = ValueError("failed")
++        with self.assertRaises(ValueError):
++            consume(db, es)
++        db.sync_state.replace_one.assert_not_called()
++        es.index.side_effect = None
++        stream.try_next.reset_mock()
++        stream.try_next.side_effect = [{"documentKey": {"_id": DOC["_id"]},
++                                       "operationType": "insert", "fullDocument": DOC}, KeyboardInterrupt]
++        with self.assertRaises(KeyboardInterrupt):
++            consume(db, es)
++        db.listings.watch.assert_called_with(full_document="updateLookup", resume_after={"_data":"old"})
++        self.assertEqual(db.sync_state.replace_one.call_args.args[1]["token"], stream.resume_token)

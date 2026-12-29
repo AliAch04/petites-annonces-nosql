@@ -6,4 +6,5 @@ uvicorn==0.34.0
 
 elasticsearch==8.15.0
 requests==2.34.2
+httpx==0.28.1
 matplotlib==3.11.2

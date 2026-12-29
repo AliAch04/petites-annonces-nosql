@@ -1,3 +1,8 @@
+import re
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
+from .search import router
+from .scripts.settings import MONGO_URI, DB_NAME
 import time
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
@@ -5,7 +10,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, Field
 from pymongo import MongoClient
 
 app = FastAPI(title="API Petites Annonces — MongoDB + Elasticsearch")
@@ -19,9 +24,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-MONGO_URI = "mongodb://localhost:27017/?replicaSet=rs0"
-client = MongoClient(MONGO_URI)
-db = client["petites_annonces"]
+app.include_router(router)
+app.mount("/recherche", StaticFiles(directory=Path(__file__).with_name("web"), html=True), name="recherche")
+client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+db = client[DB_NAME]
 
 
 # --- Utilitaires ---
@@ -49,10 +55,10 @@ class ListingCreate(BaseModel):
     title: str
     description: str
     category: str
-    price: int
+    price: int = Field(ge=0, le=2147483647)
     city: str
-    lon: float
-    lat: float
+    lon: float = Field(ge=-180, le=180)
+    lat: float = Field(ge=-90, le=90)
     seller_id: Optional[str] = None
     attributes: Dict[str, Any] = {}
 
@@ -60,10 +66,10 @@ class ListingCreate(BaseModel):
 class ListingUpdate(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
-    price: Optional[int] = None
+    price: Optional[int] = Field(None, ge=0, le=2147483647)
     city: Optional[str] = None
-    lon: Optional[float] = None
-    lat: Optional[float] = None
+    lon: Optional[float] = Field(None, ge=-180, le=180)
+    lat: Optional[float] = Field(None, ge=-90, le=90)
     attributes: Optional[Dict[str, Any]] = None
 
 
@@ -85,7 +91,7 @@ class MessageCreate(BaseModel):
 
 @app.get("/")
 def root():
-    return {"status": "API Petites Annonces en ligne", "docs": "/docs"}
+    return {"status": "API Petites Annonces en ligne", "docs": "/docs", "recherche": "/recherche/"}
 
 
 
@@ -132,6 +138,8 @@ def update_listing(listing_id: str, payload: ListingUpdate):
         update_fields["price"] = payload.price
     if payload.city is not None:
         update_fields["city"] = payload.city
+    if (payload.lon is None) != (payload.lat is None):
+        raise HTTPException(status_code=422, detail="Fournir ensemble longitude et latitude")
     if payload.lon is not None and payload.lat is not None:
         update_fields["location"] = {
             "type": "Point",
@@ -230,7 +238,7 @@ def search_mongo(
     lon: Optional[float] = None,
     lat: Optional[float] = None,
     radius_km: Optional[float] = None,
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=100),
 ):
     start = time.perf_counter()
 
@@ -262,8 +270,8 @@ def search_mongo(
             pipeline.append({
                 "$match": {
                     "$or": [
-                        {"title": {"$regex": q, "$options": "i"}},
-                        {"description": {"$regex": q, "$options": "i"}},
+                        {"title": {"$regex": re.escape(q), "$options": "i"}},
+                        {"description": {"$regex": re.escape(q), "$options": "i"}},
                     ]
                 }
             })

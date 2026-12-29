@@ -6,9 +6,10 @@ from pymongo import MongoClient, GEOSPHERE, TEXT, ASCENDING
 
 fake = Faker("fr_FR")
 
-# Connexion au Replica Set lancé via Docker Compose
-MONGO_URI = "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
-DB_NAME = "petites_annonces"
+if __package__:
+    from .settings import DB_NAME, MONGO_URI
+else:
+    from settings import DB_NAME, MONGO_URI
 
 # Villes avec coordonnées réelles [longitude, latitude]
 CITIES = [

@@ -2,10 +2,12 @@ import json
 from pathlib import Path
 from elasticsearch import Elasticsearch
 
-# Connexion à Elasticsearch
-es = Elasticsearch("http://localhost:9200")
+if __package__:
+    from .settings import ES_URL, INDEX_NAME
+else:
+    from settings import ES_URL, INDEX_NAME
 
-INDEX_NAME = "listings"
+es = Elasticsearch(ES_URL)
 
 # Chemin vers le fichier de configuration
 MAPPING_PATH = (
